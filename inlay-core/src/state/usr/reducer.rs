@@ -7,7 +7,7 @@ use ubiquisync_sql::{
 };
 use ubiquisync_tables::error::TablesError;
 
-use crate::state::usr::schema::TableSchema;
+use crate::state::usr::table_schema::TableSchema;
 
 pub struct Reducer {
     prefix: String,
