@@ -381,3 +381,113 @@ pub(super) const PK_COL_NAME: &str = "id";
 /// Separates the prefix from the base64url table UUID: `{prefix}__u{b64}`.
 const TABLE_INFIX: &str = "__u";
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(col_type: ColType, n: u8) -> Col {
+        let mut id = [n; 16];
+        id[0] = n.wrapping_mul(31).wrapping_add(7);
+        Col::new(col_type, id)
+    }
+
+    fn name(col: Col, lww: bool) -> String {
+        let mut out = String::new();
+        col.push_name(&mut out, lww);
+        out
+    }
+
+    #[test]
+    fn col_names_round_trip() {
+        for col_type in [ColType::Text, ColType::Uuid] {
+            for n in 0..8u8 {
+                let col = col(col_type, n);
+                assert_eq!(
+                    ParsedCol::parse(&name(col, false)),
+                    Some(ParsedCol::Value(col))
+                );
+                assert_eq!(
+                    ParsedCol::parse(&name(col, true)),
+                    Some(ParsedCol::Lww(col))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_rejects_names_it_does_not_model() {
+        // The primary key.
+        assert_eq!(ParsedCol::parse(PK_COL_NAME), None);
+
+        // An unknown type tag.
+        let mut unknown = name(col(ColType::Text, 1), false);
+        unknown.replace_range(0..1, "z");
+        assert_eq!(ParsedCol::parse(&unknown), None);
+
+        // A bare suffix.
+        assert_eq!(ParsedCol::parse(LWW_SUFFIX), None);
+    }
+
+    #[test]
+    fn a_value_column_whose_payload_ends_in_lww_is_not_an_lww_column() {
+        // base64url includes `_`, `l` and `w`, so a value column's payload can end
+        // in `_lww` while still being COL_NAME_LEN long. Classifying on the suffix
+        // alone would misread it as its own LWW companion.
+        let mut payload = String::new();
+        push_uuid_b64(&mut payload, &[3; 16]);
+        payload.replace_range(B64_UUID_LEN - LWW_SUFFIX.len().., LWW_SUFFIX);
+
+        let name = format!("t{payload}");
+        assert_eq!(name.len(), COL_NAME_LEN);
+        assert!(name.ends_with(LWW_SUFFIX));
+
+        match ParsedCol::parse(&name) {
+            Some(ParsedCol::Value(col)) => assert_eq!(col.col_type(), ColType::Text),
+            other => panic!("expected a value column, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn generated_column_names_never_need_escaping() {
+        let mut quoted = String::new();
+        col(ColType::Text, 5).push_quoted_name(&mut quoted);
+        assert_eq!(
+            quoted,
+            format!("\"{}\"", name(col(ColType::Text, 5), false))
+        );
+        assert_eq!(quoted.matches('"').count(), 2);
+    }
+
+    #[test]
+    fn table_name_is_prefixed_and_its_prefix_is_escaped_when_quoted() {
+        let id = [5; 16];
+
+        let mut plain = String::new();
+        push_table_name(&mut plain, "app", &id);
+        assert!(plain.starts_with("app__u"));
+        assert_eq!(plain.len(), "app".len() + TABLE_INFIX.len() + B64_UUID_LEN);
+
+        // The prefix is caller-supplied and so must survive `quote_ident`.
+        let mut hostile = String::new();
+        push_table_name(&mut hostile, "a\"b", &id);
+        assert_eq!(
+            quote_ident(&hostile),
+            format!("\"a\"\"b__u{}\"", &plain["app".len() + TABLE_INFIX.len()..])
+        );
+    }
+
+    #[test]
+    fn col_type_accepts_matches_storage_class() {
+        assert!(ColType::Text.accepts(DbType::Text));
+        assert!(!ColType::Text.accepts(DbType::Blob));
+
+        // SQLite has no native UUID type and stores one as a raw BLOB.
+        assert!(ColType::Uuid.accepts(DbType::Uuid));
+        assert!(ColType::Uuid.accepts(DbType::Blob));
+        assert!(!ColType::Uuid.accepts(DbType::Text));
+
+        // `Other` names a type the engine doesn't model; nothing accepts it.
+        assert!(!ColType::Text.accepts(DbType::Other));
+        assert!(!ColType::Uuid.accepts(DbType::Other));
+    }
+}
