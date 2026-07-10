@@ -21,7 +21,10 @@ use ubiquisync_sqlite::SqliteDb;
 use ubiquisync_tables::error::TablesError;
 
 use super::col::{Col, ColType, ParsedCol};
-use super::table_schema::{PK_COL_NAME, TableSchema, push_table_name};
+use super::join_schema::{
+    DELETED_COL_NAME, JoinSchema, LEFT_COL_NAME, RIGHT_COL_NAME, TS_COL_NAME, join_table_name,
+};
+use super::table_schema::{PK_COL_NAME, TableSchema, table_name};
 
 const PREFIX: &str = "app";
 
@@ -50,7 +53,7 @@ async fn creates_a_fresh_table(db: &dyn Db) {
     let schema = TableSchema::create_or_find(PREFIX, &id, db).await.unwrap();
 
     assert!(schema.cols().is_empty());
-    assert_eq!(schema.quoted_name(), quote_ident(&table_name(&id)));
+    assert_eq!(schema.quoted_name(), quote_ident(&table_name(PREFIX, &id)));
 
     let desc = describe(db, &id).await;
     assert_eq!(desc.pk_cols.len(), 1);
@@ -86,7 +89,7 @@ async fn ensure_column_is_additive_and_idempotent(db: &dyn Db) {
 
     let lww = find(&desc, ParsedCol::Lww(col));
     assert_eq!(lww.db_type, DbType::Integer);
-    assert!(lww.nullable);
+    assert!(!lww.nullable, "lww columns are NOT NULL DEFAULT 0");
 
     // Reconstructing from the live table recovers the same column set.
     let reopened = TableSchema::create_or_find(PREFIX, &id, db).await.unwrap();
@@ -110,7 +113,7 @@ async fn uuid_columns_use_the_backend_storage_class(db: &dyn Db) {
     assert!(ColType::Uuid.accepts(value.db_type));
 
     let reopened = TableSchema::create_or_find(PREFIX, &id, db).await.unwrap();
-    assert!(reopened.cols().contains(&col));
+    assert!(reopened.cols().contains_key(&col));
 }
 
 /// A recognized value column with no `_lww` partner means a torn schema write.
@@ -157,12 +160,90 @@ async fn ignores_columns_it_does_not_model(db: &dyn Db) {
 
     let schema = TableSchema::create_or_find(PREFIX, &id, db).await.unwrap();
     assert_eq!(schema.cols().len(), 1);
-    assert!(schema.cols().contains(&known));
+    assert!(schema.cols().contains_key(&known));
 
     // The unmodeled columns are still there — reconciliation didn't drop them.
     let desc = describe(db, &id).await;
     find(&desc, ParsedCol::Lww(orphan));
     assert!(desc.cols.iter().any(|c| c.name == "zzz"));
+}
+
+#[test]
+fn usr_join_schema_suite_sqlite() {
+    pollster::block_on(run_usr_join_schema_suite(
+        &SqliteDb::open_in_memory().unwrap(),
+    ));
+}
+
+/// Exercise [`JoinSchema`] against a real backend: creation of the fixed link
+/// shape, reopening an existing table, and rejection of a malformed one.
+async fn run_usr_join_schema_suite(db: &dyn Db) {
+    creates_a_fresh_join_table(db).await;
+    create_or_find_reopens_an_existing_join_table(db).await;
+    rejects_a_join_table_missing_its_ts_column(db).await;
+}
+
+/// A fresh join table is the fixed four-column shape: an ordered composite PK of
+/// two non-nullable UUID rows, plus the two non-nullable integer LWW columns.
+async fn creates_a_fresh_join_table(db: &dyn Db) {
+    let id = uuid(1);
+    let schema = JoinSchema::create_or_find(PREFIX, &id, db).await.unwrap();
+    assert_eq!(
+        schema.quoted_name(),
+        quote_ident(&join_table_name(PREFIX, &id))
+    );
+
+    let desc = describe_join(db, &id).await;
+
+    // Composite primary key `(left_id, right_id)`, in order, so `(A,B)` and
+    // `(B,A)` are distinct links.
+    assert_eq!(desc.pk_cols.len(), 2);
+    assert_eq!(desc.pk_cols[0].name, LEFT_COL_NAME);
+    assert_eq!(desc.pk_cols[1].name, RIGHT_COL_NAME);
+    for pk in &desc.pk_cols {
+        assert_eq!(pk.db_type, stored_db_type(db.dialect(), ColType::Uuid));
+        assert!(!pk.nullable);
+    }
+
+    for name in [TS_COL_NAME, DELETED_COL_NAME] {
+        let col = desc
+            .cols
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("column {name} not found"));
+        assert_eq!(col.db_type, DbType::Integer);
+        assert!(!col.nullable);
+    }
+}
+
+/// A second `create_or_find` reconciles the live table instead of re-creating it,
+/// and recovers the same handle.
+async fn create_or_find_reopens_an_existing_join_table(db: &dyn Db) {
+    let id = uuid(2);
+    let created = JoinSchema::create_or_find(PREFIX, &id, db).await.unwrap();
+
+    // If this re-issued the `CREATE TABLE` the backend would reject it as a
+    // duplicate, so reaching the assertions proves it took the reconcile path.
+    let reopened = JoinSchema::create_or_find(PREFIX, &id, db).await.unwrap();
+    assert_eq!(reopened.id(), created.id());
+    assert_eq!(reopened.quoted_name(), created.quoted_name());
+}
+
+/// A link table with no `__ts` can't order writes, so writing to it would silently
+/// lose last-writer-wins merges. Opening it is a hard error.
+async fn rejects_a_join_table_missing_its_ts_column(db: &dyn Db) {
+    let id = uuid(3);
+    create_raw_join_table(db, &id, false).await;
+
+    let err = JoinSchema::create_or_find(PREFIX, &id, db)
+        .await
+        .expect_err("a join table missing __ts must be rejected");
+    match err {
+        TablesError::SchemaError(msg) => {
+            assert!(msg.contains(TS_COL_NAME), "unexpected message: {msg}")
+        }
+        other => panic!("expected SchemaError, got {other:?}"),
+    }
 }
 
 /// The concrete storage class `describe_table` reports for a column of type `ct`
@@ -183,17 +264,44 @@ fn uuid(n: u8) -> Uuid {
     id
 }
 
-fn table_name(id: &Uuid) -> String {
-    let mut out = String::new();
-    push_table_name(&mut out, PREFIX, id);
-    out
-}
-
 async fn describe(db: &dyn Db, id: &Uuid) -> DbTableDescriptor {
-    db.describe_table(&table_name(id))
+    db.describe_table(&table_name(PREFIX, id))
         .await
         .unwrap()
         .expect("table should exist")
+}
+
+async fn describe_join(db: &dyn Db, id: &Uuid) -> DbTableDescriptor {
+    db.describe_table(&join_table_name(PREFIX, id))
+        .await
+        .unwrap()
+        .expect("join table should exist")
+}
+
+/// Build a join table by hand, optionally omitting `__ts`, so reconciliation can
+/// be pointed at a shape it would never itself produce.
+async fn create_raw_join_table(db: &dyn Db, id: &Uuid, with_ts: bool) {
+    let dialect = db.dialect();
+    let uuid_type = DbType::Uuid.sql_type(dialect);
+    let int_type = DbType::Integer.sql_type(dialect);
+
+    let mut sql = format!(
+        "CREATE TABLE {} (\"{LEFT_COL_NAME}\" {uuid_type} NOT NULL, \"{RIGHT_COL_NAME}\" {uuid_type} NOT NULL",
+        quote_ident(&join_table_name(PREFIX, id)),
+    );
+    if with_ts {
+        sql.push_str(&format!(
+            ", \"{TS_COL_NAME}\" {int_type} NOT NULL DEFAULT 0"
+        ));
+    }
+    sql.push_str(&format!(
+        ", \"{DELETED_COL_NAME}\" {int_type} NOT NULL DEFAULT 0"
+    ));
+    sql.push_str(&format!(
+        ", PRIMARY KEY (\"{LEFT_COL_NAME}\", \"{RIGHT_COL_NAME}\"))"
+    ));
+    sql.push_str(dialect.without_rowid());
+    db.exec(&sql, &[]).await.unwrap();
 }
 
 /// Locate a column by identity rather than by rebuilding its name: parse what the
@@ -205,16 +313,19 @@ fn find<'a>(desc: &'a DbTableDescriptor, want: ParsedCol) -> &'a DbColumnDescrip
         .unwrap_or_else(|| panic!("column {want:?} not found"))
 }
 
-/// A `CREATE TABLE` column definition for [`create_raw_table`].
+/// A `CREATE TABLE` column definition for [`create_raw_table`]. LWW columns carry
+/// `NOT NULL DEFAULT 0`, matching the shape `ensure_column` produces.
 fn col_def(col: ParsedCol, sql_type: &str) -> String {
-    let mut out = String::new();
     match col {
-        ParsedCol::Value(col) => col.push_quoted_name(&mut out),
-        ParsedCol::Lww(col) => col.push_quoted_lww_name(&mut out),
+        ParsedCol::Value(col) => {
+            let (value, _) = col.quoted_names();
+            format!("{value} {sql_type}")
+        }
+        ParsedCol::Lww(col) => {
+            let (_, lww) = col.quoted_names();
+            format!("{lww} {sql_type} NOT NULL DEFAULT 0")
+        }
     }
-    out.push(' ');
-    out.push_str(sql_type);
-    out
 }
 
 /// Build a usr table by hand, bypassing `TableSchema`, so reconciliation can be
@@ -223,7 +334,7 @@ async fn create_raw_table(db: &dyn Db, id: &Uuid, extra_cols: &[String]) {
     let dialect = db.dialect();
     let mut sql = format!(
         "CREATE TABLE {} (\"{PK_COL_NAME}\" {} NOT NULL PRIMARY KEY",
-        quote_ident(&table_name(id)),
+        quote_ident(&table_name(PREFIX, id)),
         DbType::Uuid.sql_type(dialect),
     );
     for col in extra_cols {

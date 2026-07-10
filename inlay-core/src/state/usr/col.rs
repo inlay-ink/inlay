@@ -40,35 +40,15 @@ impl Col {
         self.col_type
     }
 
-    /// `"{tag}{b64}"`, quoted and ready to splice into SQL.
-    pub(super) fn push_quoted_name(&self, out: &mut String) {
-        self.push_quoted(out, false);
-    }
-
-    /// `"{tag}{b64}_lww"`, this column's LWW-timestamp companion.
-    pub(super) fn push_quoted_lww_name(&self, out: &mut String) {
-        self.push_quoted(out, true);
-    }
-
-    /// A generated column name is drawn entirely from the base64url alphabet
-    /// plus a tag byte and `_lww`, so it can never contain a quote to escape and
-    /// doesn't need `quote_ident`.
-    pub(super) fn push_quoted(&self, out: &mut String, lww: bool) {
-        out.push('"');
-        self.push_name(out, lww);
-        out.push('"');
-    }
-
-    /// The unquoted name, as `describe_table` reports it. Only reconciliation
-    /// sees unquoted column names, and it recovers them by parsing rather than by
-    /// rebuilding, so this stays private.
-    fn push_name(&self, out: &mut String, lww: bool) {
-        out.reserve(COL_NAME_LEN + if lww { LWW_SUFFIX.len() } else { 0 });
-        out.push(self.col_type.tag() as char);
-        push_uuid_b64(out, &self.id);
-        if lww {
-            out.push_str(LWW_SUFFIX);
-        }
+    /// This column's quoted SQL names: `("{tag}{b64}", "{tag}{b64}_lww")`.
+    /// Usually generated once then cached.`.
+    pub(super) fn quoted_names(&self) -> (String, String) {
+        let tag = self.col_type.tag() as char;
+        let b64 = uuid_b64(&self.id);
+        (
+            format!("\"{tag}{b64}\""),
+            format!("\"{tag}{b64}{LWW_SUFFIX}\""),
+        )
     }
 
     fn parse_name(name: &str) -> Option<Self> {
@@ -137,9 +117,9 @@ impl ParsedCol {
 }
 
 /// A UUID as an unpadded base64url identifier fragment. Every usr SQL name — a
-/// column here, a table in `table_schema` — is built from one.
-pub(super) fn push_uuid_b64(out: &mut String, id: &Uuid) {
-    BASE64_URL_SAFE_NO_PAD.encode_string(id, out);
+/// column via [`Col::quoted_names`], a table in `table_schema` — is built from one.
+pub(super) fn uuid_b64(id: &Uuid) -> String {
+    BASE64_URL_SAFE_NO_PAD.encode(id)
 }
 
 /// Length of a 16-byte UUID in unpadded base64url.
@@ -159,10 +139,12 @@ mod tests {
         Col::new(col_type, id)
     }
 
+    /// The unquoted name, as `describe_table` reports it — the quoted name with its
+    /// wrapping quotes stripped.
     fn name(col: Col, lww: bool) -> String {
-        let mut out = String::new();
-        col.push_name(&mut out, lww);
-        out
+        let (value, lww_name) = col.quoted_names();
+        let quoted = if lww { lww_name } else { value };
+        quoted.trim_matches('"').to_string()
     }
 
     #[test]
@@ -201,8 +183,7 @@ mod tests {
         // base64url includes `_`, `l` and `w`, so a value column's payload can end
         // in `_lww` while still being COL_NAME_LEN long. Classifying on the suffix
         // alone would misread it as its own LWW companion.
-        let mut payload = String::new();
-        push_uuid_b64(&mut payload, &[3; 16]);
+        let mut payload = uuid_b64(&[3; 16]);
         payload.replace_range(B64_UUID_LEN - LWW_SUFFIX.len().., LWW_SUFFIX);
 
         let name = format!("t{payload}");
@@ -216,14 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn quoted_names_are_tag_b64_and_lww_suffix() {
+        // A zero UUID is 22 base64url `A`s; Text tags with `t`.
+        let (value, lww) = Col::new(ColType::Text, [0; 16]).quoted_names();
+        assert_eq!(value, r#""tAAAAAAAAAAAAAAAAAAAAAA""#);
+        assert_eq!(lww, r#""tAAAAAAAAAAAAAAAAAAAAAA_lww""#);
+    }
+
+    #[test]
     fn generated_column_names_never_need_escaping() {
-        let mut quoted = String::new();
-        col(ColType::Text, 5).push_quoted_name(&mut quoted);
-        assert_eq!(
-            quoted,
-            format!("\"{}\"", name(col(ColType::Text, 5), false))
-        );
-        assert_eq!(quoted.matches('"').count(), 2);
+        let (value, lww) = col(ColType::Text, 5).quoted_names();
+        // Only the two wrapping quotes, nothing inside to escape.
+        assert_eq!(value.matches('"').count(), 2);
+        assert!(value.starts_with('"') && value.ends_with('"'));
+        assert!(lww.ends_with("_lww\""));
     }
 
     #[test]

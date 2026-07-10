@@ -3,6 +3,7 @@
 
 mod col;
 mod event;
+mod join_schema;
 mod op;
 mod reducer;
 mod table_schema;
