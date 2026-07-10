@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+  "inlay-core",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/inlay-ink/inlay"
+
+[workspace.dependencies]
+ubiquisync-core = "0.0.3"
+ubiquisync-sql = "0.0.3"
+ubiquisync-tables = "0.0.3"
+async-trait = "0.1"
+base64 = "0.22"
