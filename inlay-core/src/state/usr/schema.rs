@@ -138,13 +138,192 @@ impl TableSchema {
         db.exec(&sql, &[]).await?;
         Ok(())
     }
+
+    /// Rebuild the schema of a table that already exists, validating that its
+    /// shape is one this code can safely write to.
+    fn from_db_descriptor(id: &Uuid, db_table: DbTableDescriptor) -> Result<Self, TablesError> {
+        let [pk] = db_table.pk_cols.as_slice() else {
+            return schema_mismatch(
+                id,
+                format!(
+                    "expected exactly 1 primary key column, got {}",
+                    db_table.pk_cols.len()
+                ),
+            );
+        };
+        if pk.name != PK_COL_NAME {
+            return schema_mismatch(
+                id,
+                format!("expected primary key column {PK_COL_NAME}, got {}", pk.name),
+            );
+        }
+        if !ColType::Uuid.accepts(pk.db_type) {
+            return schema_mismatch(
+                id,
+                format!(
+                    "primary key {PK_COL_NAME} has db type {:?}, which can't hold a UUID",
+                    pk.db_type
+                ),
+            );
+        }
+        if pk.nullable {
+            return schema_mismatch(
+                id,
+                format!("primary key {PK_COL_NAME} shouldn't be nullable"),
+            );
+        }
+
+        // Columns that aren't a recognized value or LWW column are left in place
+        // and ignored: a newer peer may have added columns this build doesn't
+        // model yet, and an old build must reconcile such a table without
+        // destroying them. An LWW column with no value partner falls in the same
+        // bucket — only a *known* value column missing its LWW partner is a hard
+        // error.
+        let mut values: Vec<(Col, &DbColumnDescription)> = Vec::new();
+        let mut lww_cols: BTreeMap<Col, &DbColumnDescription> = BTreeMap::new();
+        for desc in &db_table.cols {
+            match ParsedCol::parse(&desc.name) {
+                Some(ParsedCol::Value(col)) => values.push((col, desc)),
+                Some(ParsedCol::Lww(col)) => {
+                    lww_cols.insert(col, desc);
+                }
+                None => {}
+            }
+        }
+
+        let mut cols = BTreeSet::new();
+        for (col, value) in values {
+            let Some(lww) = lww_cols.get(&col) else {
+                return schema_mismatch(id, format!("missing lww column for {}", value.name));
+            };
+
+            if !col.col_type.accepts(value.db_type) {
+                return schema_mismatch(
+                    id,
+                    format!(
+                        "column {} db type {:?} doesn't match column type {:?}",
+                        value.name, value.db_type, col.col_type,
+                    ),
+                );
+            }
+            if !value.nullable {
+                return schema_mismatch(id, format!("column {} is not nullable", value.name));
+            }
+            if lww.db_type != DbType::Integer {
+                return schema_mismatch(
+                    id,
+                    format!(
+                        "lww column {} db type {:?} doesn't match {:?}",
+                        lww.name,
+                        lww.db_type,
+                        DbType::Integer,
+                    ),
+                );
+            }
+            if !lww.nullable {
+                return schema_mismatch(id, format!("lww column {} is not nullable", lww.name));
+            }
+
+            cols.insert(col);
+        }
+
+        Ok(Self {
+            id: *id,
+            quoted_name: quote_ident(&db_table.name),
+            cols,
+        })
+    }
 }
 
-fn fmt_table_name(prefix: &str, id: &Uuid) -> String {
-    let id_b64 = uuid_to_b64(id);
-    format!("{prefix}__u{id_b64}")
+impl Col {
+    pub(super) const fn new(col_type: ColType, id: Uuid) -> Self {
+        Self { col_type, id }
+    }
+
+    pub(super) const fn col_type(&self) -> ColType {
+        self.col_type
+    }
+
+    /// `"{tag}{b64}"`, quoted and ready to splice into SQL.
+    pub(super) fn push_quoted_name(&self, out: &mut String) {
+        self.push_quoted(out, false);
+    }
+
+    /// `"{tag}{b64}_lww"`, this column's LWW-timestamp companion.
+    pub(super) fn push_quoted_lww_name(&self, out: &mut String) {
+        self.push_quoted(out, true);
+    }
+
+    /// A generated column name is drawn entirely from the base64url alphabet
+    /// plus a tag byte and `_lww`, so it can never contain a quote to escape and
+    /// doesn't need `quote_ident`.
+    fn push_quoted(&self, out: &mut String, lww: bool) {
+        out.push('"');
+        self.push_name(out, lww);
+        out.push('"');
+    }
+
+    /// The unquoted name, as `describe_table` reports it. Only reconciliation
+    /// sees unquoted column names, and it recovers them by parsing rather than by
+    /// rebuilding, so this stays private.
+    fn push_name(&self, out: &mut String, lww: bool) {
+        out.reserve(COL_NAME_LEN + if lww { LWW_SUFFIX.len() } else { 0 });
+        out.push(self.col_type.tag() as char);
+        push_uuid_b64(out, &self.id);
+        if lww {
+            out.push_str(LWW_SUFFIX);
+        }
+    }
+
+    fn parse_name(name: &str) -> Option<Self> {
+        if name.len() != COL_NAME_LEN {
+            return None;
+        }
+        let (&tag, b64) = name.as_bytes().split_first()?;
+        let col_type = ColType::from_tag(tag)?;
+
+        let mut id: Uuid = [0; 16];
+        match BASE64_URL_SAFE_NO_PAD.decode_slice(b64, &mut id) {
+            Ok(len) if len == id.len() => Some(Self { col_type, id }),
+            _ => None,
+        }
+    }
 }
 
-fn uuid_to_b64(uuid: &Uuid) -> String {
-    BASE64_URL_SAFE_NO_PAD.encode(&uuid)
+impl ColType {
+    /// The generic SQL storage class this column type materializes to.
+    pub(super) const fn db_type(self) -> DbType {
+        match self {
+            Self::Text => DbType::Text,
+            Self::Uuid => DbType::Uuid,
+        }
+    }
+
+    /// Whether an existing database column of type `db` can hold values of this
+    /// column type. `Uuid` accepts a raw `Blob` because that is how backends
+    /// without a native UUID type (SQLite) store it.
+    pub(super) const fn accepts(self, db: DbType) -> bool {
+        match self {
+            Self::Text => matches!(db, DbType::Text),
+            Self::Uuid => matches!(db, DbType::Uuid | DbType::Blob),
+        }
+    }
+
+    /// The leading byte of a column name of this type.
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Text => b't',
+            Self::Uuid => b'u',
+        }
+    }
+
+    /// Inverse of [`tag`](Self::tag).
+    const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            b't' => Some(Self::Text),
+            b'u' => Some(Self::Uuid),
+            _ => None,
+        }
+    }
 }
+
