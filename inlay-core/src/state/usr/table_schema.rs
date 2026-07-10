@@ -58,30 +58,26 @@ impl TableSchema {
         }
 
         let dialect = db.dialect();
-        let mut sql = String::new();
         let mut batch = db.new_batch();
 
         // Both ALTERs go in one batch: `from_db_descriptor` rejects a value
         // column whose LWW partner is missing, so a torn write would poison the
         // table for every later open.
-        push_add_column(
-            &mut sql,
+        let value_sql = add_column_sql(
             &self.quoted_name,
             col,
             false,
             col.col_type().db_type().sql_type(dialect),
         );
-        batch.add_statement(&sql, &[]);
+        batch.add_statement(&value_sql, &[]);
 
-        sql.clear();
-        push_add_column(
-            &mut sql,
+        let lww_sql = add_column_sql(
             &self.quoted_name,
             col,
             true,
             DbType::Integer.sql_type(dialect),
         );
-        batch.add_statement(&sql, &[]);
+        batch.add_statement(&lww_sql, &[]);
 
         batch.commit().await?;
         self.cols.insert(col);
@@ -242,20 +238,21 @@ fn create_table_sql(quoted_name: &str, dialect: SqlDialect) -> String {
     sql
 }
 
-fn push_add_column(out: &mut String, quoted_table: &str, col: Col, lww: bool, sql_type: &str) {
-    out.push_str("ALTER TABLE ");
-    out.push_str(quoted_table);
-    out.push_str(" ADD COLUMN ");
-    col.push_quoted(out, lww);
-    out.push(' ');
-    out.push_str(sql_type);
+fn add_column_sql(quoted_table: &str, col: Col, lww: bool, sql_type: &str) -> String {
+    let mut sql = String::from("ALTER TABLE ");
+    sql.push_str(quoted_table);
+    sql.push_str(" ADD COLUMN ");
+    col.push_quoted(&mut sql, lww);
+    sql.push(' ');
+    sql.push_str(sql_type);
     // The LWW timestamp is a `0 = never written` sentinel, never NULL, so its
     // merge comparison needs no COALESCE — existing rows get 0 for the new column.
     // The value column stays nullable: it holds real data, including NULL.
     if lww {
-        out.push_str(" NOT NULL DEFAULT 0");
+        sql.push_str(" NOT NULL DEFAULT 0");
     }
-    out.push(';');
+    sql.push(';');
+    sql
 }
 
 /// The sole primary-key column of every usr table.
@@ -279,17 +276,13 @@ mod tests {
     fn add_column_sql_names_the_column_and_its_type() {
         let col = Col::new(ColType::Text, [0; 16]);
 
-        let mut value = String::new();
-        push_add_column(&mut value, "\"u\"", col, false, "TEXT");
         assert_eq!(
-            value,
+            add_column_sql("\"u\"", col, false, "TEXT"),
             r#"ALTER TABLE "u" ADD COLUMN "tAAAAAAAAAAAAAAAAAAAAAA" TEXT;"#
         );
 
-        let mut lww = String::new();
-        push_add_column(&mut lww, "\"u\"", col, true, "INTEGER");
         assert_eq!(
-            lww,
+            add_column_sql("\"u\"", col, true, "INTEGER"),
             r#"ALTER TABLE "u" ADD COLUMN "tAAAAAAAAAAAAAAAAAAAAAA_lww" INTEGER NOT NULL DEFAULT 0;"#
         );
     }
