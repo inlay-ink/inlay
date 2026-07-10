@@ -12,3 +12,7 @@ ubiquisync-sql.workspace = true
 ubiquisync-tables.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+
+[dev-dependencies]
+ubiquisync-sqlite.workspace = true
+pollster.workspace = true

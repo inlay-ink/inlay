@@ -7,6 +7,9 @@ mod reducer;
 mod schema;
 mod upsert;
 
+#[cfg(test)]
+mod tests;
+
 pub use event::*;
 pub use op::*;
 pub use reducer::*;

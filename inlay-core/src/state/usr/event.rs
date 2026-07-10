@@ -61,13 +61,14 @@ impl RoutableEvent for ChangeEvent {
         //     WatchTarget::TableRow(table_id, primary_key),
         // ]
         // .into_iter()
-        match self {
+        let targets: Vec<Self::Target> = match self {
             ChangeEvent::Upsert(upsert_result) => {
                 todo!()
             }
             ChangeEvent::Join(join_result) => todo!(),
             ChangeEvent::TableChanged(set_table_result) => todo!(),
             ChangeEvent::Deleted(delete_result) => todo!(),
-        }
+        };
+        targets.into_iter()
     }
 }
