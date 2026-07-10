@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ubiquisync_core::uuid::Uuid;
 use ubiquisync_sql::{
     db::{Db, DbColumnDescription, DbTableDescriptor, DbType},
+    dialect::SqlDialect,
     util::quote_ident,
 };
 use ubiquisync_tables::error::TablesError;
@@ -103,18 +104,7 @@ impl TableSchema {
     }
 
     async fn create_table(&self, db: &dyn Db) -> Result<(), TablesError> {
-        let dialect = db.dialect();
-
-        let mut sql = String::from("CREATE TABLE ");
-        sql.push_str(&self.quoted_name);
-        sql.push_str(" (\"");
-        sql.push_str(PK_COL_NAME);
-        sql.push_str("\" ");
-        sql.push_str(DbType::Uuid.sql_type(dialect));
-        sql.push_str(" NOT NULL PRIMARY KEY)");
-        sql.push_str(dialect.without_rowid());
-        sql.push(';');
-
+        let sql = create_table_sql(&self.quoted_name, db.dialect());
         db.exec(&sql, &[]).await?;
         Ok(())
     }
@@ -202,8 +192,11 @@ impl TableSchema {
                     ),
                 );
             }
-            if !lww.nullable {
-                return schema_mismatch(id, format!("lww column {} is not nullable", lww.name));
+            if lww.nullable {
+                return schema_mismatch(
+                    id,
+                    format!("lww column {} should not be nullable", lww.name),
+                );
             }
 
             cols.insert(col);
@@ -233,6 +226,22 @@ pub(super) fn push_table_name(out: &mut String, prefix: &str, id: &Uuid) {
     push_uuid_b64(out, id);
 }
 
+/// The `CREATE TABLE` DDL for a fresh usr row table: a single UUID primary key;
+/// value columns arrive later via `ensure_column`. Standalone so a unit test can
+/// pin the exact SQL against a readable literal.
+fn create_table_sql(quoted_name: &str, dialect: SqlDialect) -> String {
+    let mut sql = String::from("CREATE TABLE ");
+    sql.push_str(quoted_name);
+    sql.push_str(" (\"");
+    sql.push_str(PK_COL_NAME);
+    sql.push_str("\" ");
+    sql.push_str(DbType::Uuid.sql_type(dialect));
+    sql.push_str(" NOT NULL PRIMARY KEY)");
+    sql.push_str(dialect.without_rowid());
+    sql.push(';');
+    sql
+}
+
 fn push_add_column(out: &mut String, quoted_table: &str, col: Col, lww: bool, sql_type: &str) {
     out.push_str("ALTER TABLE ");
     out.push_str(quoted_table);
@@ -240,6 +249,12 @@ fn push_add_column(out: &mut String, quoted_table: &str, col: Col, lww: bool, sq
     col.push_quoted(out, lww);
     out.push(' ');
     out.push_str(sql_type);
+    // The LWW timestamp is a `0 = never written` sentinel, never NULL, so its
+    // merge comparison needs no COALESCE — existing rows get 0 for the new column.
+    // The value column stays nullable: it holds real data, including NULL.
+    if lww {
+        out.push_str(" NOT NULL DEFAULT 0");
+    }
     out.push(';');
 }
 
@@ -251,6 +266,33 @@ const TABLE_INFIX: &str = "__u";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_table_sql_is_a_single_uuid_primary_key() {
+        assert_eq!(
+            create_table_sql("\"u\"", SqlDialect::Sqlite),
+            r#"CREATE TABLE "u" ("id" BLOB NOT NULL PRIMARY KEY) WITHOUT ROWID;"#
+        );
+    }
+
+    #[test]
+    fn add_column_sql_names_the_column_and_its_type() {
+        let col = Col::new(ColType::Text, [0; 16]);
+
+        let mut value = String::new();
+        push_add_column(&mut value, "\"u\"", col, false, "TEXT");
+        assert_eq!(
+            value,
+            r#"ALTER TABLE "u" ADD COLUMN "tAAAAAAAAAAAAAAAAAAAAAA" TEXT;"#
+        );
+
+        let mut lww = String::new();
+        push_add_column(&mut lww, "\"u\"", col, true, "INTEGER");
+        assert_eq!(
+            lww,
+            r#"ALTER TABLE "u" ADD COLUMN "tAAAAAAAAAAAAAAAAAAAAAA_lww" INTEGER NOT NULL DEFAULT 0;"#
+        );
+    }
 
     #[test]
     fn table_name_is_prefixed_and_its_prefix_is_escaped_when_quoted() {
