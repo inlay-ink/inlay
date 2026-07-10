@@ -327,3 +327,57 @@ impl ColType {
     }
 }
 
+impl ParsedCol {
+    /// Classify an unquoted column name, or `None` if it isn't one this build
+    /// models.
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        // Detect columns by length, not just suffix because the suffix itself is
+        // valide base64
+        match name.strip_suffix(LWW_SUFFIX) {
+            Some(base) if base.len() == COL_NAME_LEN => Col::parse_name(base).map(Self::Lww),
+            _ => Col::parse_name(name).map(Self::Value),
+        }
+    }
+}
+
+fn schema_mismatch<T>(id: &Uuid, detail: String) -> Result<T, TablesError> {
+    let mut name = String::new();
+    push_uuid_b64(&mut name, id);
+    Err(TablesError::SchemaError(format!(
+        "usr table {name}: {detail}"
+    )))
+}
+
+fn push_uuid_b64(out: &mut String, id: &Uuid) {
+    BASE64_URL_SAFE_NO_PAD.encode_string(id, out);
+}
+
+/// The unquoted table name
+pub(super) fn push_table_name(out: &mut String, prefix: &str, id: &Uuid) {
+    out.reserve(prefix.len() + TABLE_INFIX.len() + B64_UUID_LEN);
+    out.push_str(prefix);
+    out.push_str(TABLE_INFIX);
+    push_uuid_b64(out, id);
+}
+
+fn push_add_column(out: &mut String, quoted_table: &str, col: Col, lww: bool, sql_type: &str) {
+    out.push_str("ALTER TABLE ");
+    out.push_str(quoted_table);
+    out.push_str(" ADD COLUMN ");
+    col.push_quoted(out, lww);
+    out.push(' ');
+    out.push_str(sql_type);
+    out.push(';');
+}
+
+/// Length of a 16-byte UUID in unpadded base64url.
+const B64_UUID_LEN: usize = 22;
+/// A value column's name: a type tag byte followed by a base64url UUID.
+const COL_NAME_LEN: usize = 1 + B64_UUID_LEN;
+/// Suffix of a value column's companion LWW-timestamp column.
+const LWW_SUFFIX: &str = "_lww";
+/// The sole primary-key column of every usr table.
+pub(super) const PK_COL_NAME: &str = "id";
+/// Separates the prefix from the base64url table UUID: `{prefix}__u{b64}`.
+const TABLE_INFIX: &str = "__u";
+
